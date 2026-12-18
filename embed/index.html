@@ -193,6 +193,14 @@ body[data-poster="idle"] #poster-optical-fallback {display:none;}
  #tip-exact .tip-mobile-break{display:initial}
 }
 @media(prefers-reduced-motion:reduce){#tip-exact .tip-rule{transition:none}}
+/* Animate only a narrow strip; static lettering keeps the original CRT filter. */
+#tip-rule-band {
+  position:fixed;inset:0;z-index:2;pointer-events:none;
+  transform:scale(1.06);transform-origin:center;
+}
+body:not([data-poster="tip"]) #tip-rule-band {display:none;}
+#tip-rule-band canvas {position:absolute;display:block;}
+
 </style>
 
 <style>
@@ -1618,65 +1626,137 @@ requestAnimationFrame(frame);
   const svg=document.querySelector('#tip-exact .tip-rule');
   const base=svg?.querySelector('line');
   if(!base||!window.requestAnimationFrame) return;
+  const scene=svg.closest('#tip-scene');
+  const band=document.createElement('div'), clip=document.createElement('div'), sprite=document.createElement('canvas');
+  band.id='tip-rule-band';
+  band.hidden=true;
+  band.setAttribute('aria-hidden','true');
+  clip.append(sprite);band.append(clip);
+  scene.after(band);
+  const ctx=sprite.getContext('2d');
   const wave=document.createElementNS('http://www.w3.org/2000/svg','path');
   wave.setAttribute('fill','black');
   wave.setAttribute('shape-rendering','crispEdges');
   wave.setAttribute('display','none');
   svg.append(wave);
   const reduced=matchMedia('(prefers-reduced-motion: reduce)');
+  const compact=matchMedia('(max-aspect-ratio: 4/5), (pointer: coarse)');
   const signature=[-1,-2,-3,-2,-1,0,1,1];
-  let frame=0, start=null, cached=-1, lastCount=0, lastHeight=0;
   const visible=()=>document.body.dataset.poster==='tip'&&!document.hidden&&!reduced.matches;
-  function flat(){
-    wave.setAttribute('display','none');
-    base.removeAttribute('display');
-    cached=-1;
+  let frame=0,start=null,cached=-1,map=null,w=0,h=0,animation;
+  const image=new Image();
+  image.onload=()=>{
+    const tex=document.createElement('canvas');
+    tex.width=image.width; tex.height=image.height;
+    const pen=tex.getContext('2d',{willReadFrequently:true});
+    if(!pen)return;
+    pen.drawImage(image,0,0);
+    map=pen.getImageData(0,0,tex.width,tex.height);
+    gate();
+  };
+  image.src=document.querySelector('#poster-tube-curvature feImage').getAttribute('href');
+  // Sample the same red/green displacement map used by the static SVG filter.
+  function sample(x,y,c){
+    const {width,height,data}=map;
+    x=Math.max(0,Math.min(width-1,x*width-.5));
+    y=Math.max(0,Math.min(height-1,y*height-.5));
+    const a=Math.floor(x), b=Math.floor(y), u=x-a,v=y-b;
+    const i=4*(b*width+a)+c;
+    const dx=a<width-1?4:0,dy=b<height-1?4*width:0;
+    return ((data[i]*(1-u)+data[i+dx]*u)*(1-v)+(data[i+dy]*(1-u)+data[i+dy+dx]*u)*v)/255-.5;
   }
-  const decimal=n=>Math.abs(n)<.00001?'0':n.toFixed(4);
+  function fit(){
+    const box=svg.getBoundingClientRect(),bounds=scene.getBoundingClientRect();
+    w=box.width; h=box.height;
+    cached=-1;
+    wave.setAttribute('display','none'); base.removeAttribute('display');
+    animation?.cancel(); animation=null;
+    const W=scene.clientWidth,H=scene.clientHeight;
+    band.hidden=!ctx||!map||compact.matches||!visible()||!w||!h||!W||!H||!sprite.animate;
+    if(band.hidden)return;
+    const left=(box.left-bounds.left)/bounds.width*W;
+    const y=(box.top-bounds.top)/bounds.height*H;
+    const span=w/bounds.width*W, thick=h/bounds.height*H;
+    const n=Math.max(18,Math.min(180,Math.round(w/Math.max(4,h*1.15))));
+    const step=span/n, pixel=(h<2.2?.67:1)*thick/h;
+    const warp=(x,center)=>{
+      let u=x/W,v=center/H;
+      for(let j=0;j<3;j++){
+        const a=u,b=v;
+        u=x/W-.08*sample(a,b,0);
+        v=center/H-.08*sample(a,b,1);
+      }
+      return [u*W,v*H];
+    };
+    const [x0]=warp(left,y+thick/2),[x1]=warp(left+span,y+thick/2);
+    Object.assign(clip.style,{position:'absolute',left:x0+'px',width:(x1-x0)+'px',
+      top:'0',height:'100%',overflow:'hidden'});
+    const dpr=Math.min(devicePixelRatio||1,2);
+    const spriteWidth=step*signature.length, spriteHeight=thick+12;
+    sprite.width=Math.ceil(spriteWidth*dpr);sprite.height=Math.ceil(spriteHeight*dpr);
+    Object.assign(sprite.style,{width:spriteWidth+'px',height:spriteHeight+'px'});
+    ctx.scale(sprite.width/spriteWidth,sprite.height/spriteHeight);
+    ctx.fillStyle='white';
+    ctx.fillRect(0,0,spriteWidth,spriteHeight);
+    ctx.fillStyle='black';
+    [...signature].reverse().forEach((shift,i)=>{
+      const x=Math.round(i*step*sprite.width/spriteWidth)/(sprite.width/spriteWidth);
+      const right=Math.round((i+1)*step*sprite.width/spriteWidth)/(sprite.width/spriteWidth);
+      ctx.fillRect(x,6+shift*pixel,right-x,thick);
+    });
+    const frames=[];
+    const rolling=(n+signature.length)*14,total=rolling+300;
+    for(let i=0;i<=n+signature.length;i++){
+      const [x,cy]=warp(left+(i-signature.length+1)*step,y+thick/2);
+      frames.push({offset:i*14/total,transform:'translate('+ (x-x0)+'px,'+(cy-spriteHeight/2)+'px)',easing:'steps(1, jump-end)'});
+    }
+    frames.push({...frames.at(-1),offset:1});
+    animation=sprite.animate(frames,{duration:total,iterations:Infinity});
+  }
+  function svgFrame(head,n){
+    if(head<0){wave.setAttribute('display','none');base.removeAttribute('display');return;}
+    const decimal=v=>Math.abs(v)<.00001?'0':v.toFixed(4);
+    const pixel=(h<2.2?.67:1)*7/h, xAt=i=>1091*i/n;
+    const from=Math.max(0,head-signature.length+1), to=Math.min(n,head+1);
+    const rect=(lo,hi,dy)=>hi>lo?'M'+decimal(lo)+' '+decimal(dy)+'H'+decimal(hi)+'v7H'+decimal(lo)+'Z':'';
+    let d=rect(0,xAt(from),0);
+    for(let i=from;i<to;i++)d+=rect(xAt(i),xAt(i+1),signature[head-i]*pixel);
+    d+=rect(xAt(to),1091,0);
+    wave.setAttribute('d',d);wave.removeAttribute('display');base.setAttribute('display','none');
+  }
   function track(now){
     frame=0;
-    if(!visible()){flat();start=null;return;}
-    const box=svg.getBoundingClientRect(), w=box.width, h=box.height;
+    if(!visible()||animation){gate();return;}
     if(w>0&&h>0){
-      if(start===null)start=now;
+      start??=now;
       const n=Math.max(18,Math.min(180,Math.round(w/Math.max(4,h*1.15))));
-      const interval=14;
-      const rolling=(n+signature.length)*interval;
-      const age=(now-start)%(rolling+300);
-      const head=Math.floor(age/interval);
-      if(head>=n+signature.length || age>=rolling)flat();
-      else if(head!==cached || lastCount!==n || lastHeight!==h){
-        const pixel=(h<2.2?.67:1)*7/h;
-        const xAt=i=>1091*i/n;
-        const from=Math.max(0,head-signature.length+1);
-        const to=Math.min(n,head+1);
-        const rect=(lo,hi,dy)=>hi>lo?'M'+decimal(lo)+' '+decimal(dy)+'H'+decimal(hi)+'v7H'+decimal(lo)+'Z':'';
-        let d=rect(0,xAt(from),0);
-        for(let i=from;i<to;i++)d+=rect(xAt(i),xAt(i+1),signature[head-i]*pixel);
-        d+=rect(xAt(to),1091,0);
-        if(from<=to){
-          wave.setAttribute('d',d);
-          wave.removeAttribute('display');
-          base.setAttribute('display','none');
-        }else flat();
-        cached=head;lastCount=n;lastHeight=h;
+      const rolling=(n+signature.length)*14, age=(now-start)%(rolling+300);
+      const head=age>=rolling?-1:Math.floor(age/14);
+      if(head!==cached){
+        svgFrame(head,n);
+        cached=head;
       }
     }
     frame=requestAnimationFrame(track);
   }
   function gate(){
-    if(visible()){
+    fit();
+    if(visible()&&!animation){
       if(!frame){start=null;frame=requestAnimationFrame(track);}
     }else{
       if(frame)cancelAnimationFrame(frame);
-      frame=0;start=null;flat();
+      frame=0;start=null;
     }
   }
   new MutationObserver(gate).observe(document.body,{attributes:true,attributeFilter:['data-poster']});
   document.addEventListener('visibilitychange',gate);
   reduced.addEventListener?.('change',gate);
+  compact.addEventListener?.('change',gate);
+  window.addEventListener('resize',gate,{passive:true});
+  if(window.ResizeObserver)new ResizeObserver(gate).observe(svg);
   gate();
 })();
 </script>
+
 </body>
 </html>
